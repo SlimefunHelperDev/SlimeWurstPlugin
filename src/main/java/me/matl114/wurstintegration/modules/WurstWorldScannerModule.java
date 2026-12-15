@@ -3,10 +3,12 @@ package me.matl114.wurstintegration.modules;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.BiPredicate;
 import me.matl114.events.Event;
 import me.matl114.events.Listener;
+import me.matl114.events.impl.BlockUpdate;
 import me.matl114.hacks.WorldTasks;
+import me.matl114.hacks.utils.world.BlockPredicate;
+import me.matl114.hacks.utils.world.BlockScanner;
 import me.matl114.managers.config.Config;
 import net.minecraft.block.BlockState;
 import net.minecraft.util.math.BlockPos;
@@ -30,9 +32,8 @@ public abstract class WurstWorldScannerModule extends WurstRenderModule {
         super.registerAll();
         registerListener(Listener.getPreWorldScannListener(), this::requestWorldScan);
         registerListener(Listener.getResetWorldScannListener(), this::resetWorldScan);
-        registerListener(Listener.getWorldScannChunkBlockFilterList(), this::addWorldScanFilter);
-        registerListener(Listener.getWorldScannChunkResult(), this::onChunkScanResult);
-        registerListener(Listener.getWorldScannBlockResult(), this::onBlockScanResult);
+        registerListener(Listener.getWorldAsyncScannChunk(), this::registerChunkScanner);
+        registerListener(Listener.getWorldAsyncScannBlock(), this::onBlockScanResult);
         registerListener(Listener.getPostGameTick(), this::onScannerPostGameTick);
         scannerInitialized = true;
         if (enable.get()) {
@@ -101,40 +102,44 @@ public abstract class WurstWorldScannerModule extends WurstRenderModule {
         scannedBlocks.clear();
     }
 
-    private void addWorldScanFilter(Event<List<BiPredicate<BlockPos, BlockState>>> event) {
-        if (enable.get()) {
-            event.context.add(this::matchesScannedBlock);
-        }
-    }
-
-    private void onChunkScanResult(Event<Map<BlockPos, BlockState>> event) {
-        if (!enable.get()) {
-            return;
-        }
+    private void registerChunkScanner(Event<List<BlockScanner>> event) {
         ChunkPos chunkPos = event.getArgs(0);
-        Map<BlockPos, BlockState> filtered = new ConcurrentHashMap<>();
-        event.context.forEach((pos, state) -> {
-            if (matchesScannedBlock(pos, state)) {
-                filtered.put(pos, state);
-            }
-        });
-        if (filtered.isEmpty()) {
-            scannedBlocks.remove(chunkPos);
-        } else {
-            scannedBlocks.put(chunkPos, filtered);
-        }
-    }
-
-    private void onBlockScanResult(Event<BlockState> event) {
+        scannedBlocks.remove(chunkPos);
         if (!enable.get()) {
             return;
         }
-        BlockPos pos = event.getArgs(0);
-        ChunkPos chunkPos = event.getArgs(1);
-        Map<BlockPos, BlockState> chunk = scannedBlocks.computeIfAbsent(chunkPos, ignored -> new ConcurrentHashMap<>());
-        if (matchesScannedBlock(pos, event.context)) {
-            chunk.put(pos, event.context);
-        } else {
+
+        BlockPredicate predicate = new BlockPredicate() {
+            @Override
+            public boolean isType(BlockState state) {
+                return true;
+            }
+
+            @Override
+            public boolean test(BlockPos pos, BlockState state) {
+                return matchesScannedBlock(pos, state);
+            }
+        };
+        event.context.add(new BlockScanner(predicate, (pos, state) -> {
+            if (enable.get()) {
+                scannedBlocks.computeIfAbsent(chunkPos, ignored -> new ConcurrentHashMap<>())
+                        .put(pos.toImmutable(), state);
+            }
+        }));
+    }
+
+    private void onBlockScanResult(Event<BlockUpdate> event) {
+        if (!enable.get()) {
+            return;
+        }
+        BlockUpdate update = event.context;
+        BlockPos pos = update.pos();
+        ChunkPos chunkPos = new ChunkPos(pos);
+        Map<BlockPos, BlockState> chunk = scannedBlocks.get(chunkPos);
+        if (matchesScannedBlock(pos, update.newState())) {
+            scannedBlocks.computeIfAbsent(chunkPos, ignored -> new ConcurrentHashMap<>())
+                    .put(pos, update.newState());
+        } else if (chunk != null) {
             chunk.remove(pos);
             if (chunk.isEmpty()) {
                 scannedBlocks.remove(chunkPos, chunk);
